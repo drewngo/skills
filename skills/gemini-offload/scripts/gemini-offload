@@ -71,7 +71,7 @@ clean)
   fi
   git worktree remove ${force:+--force} "$wt"
   if [ -n "$force" ]; then git branch -D "gemini/$name"; else git branch -d "gemini/$name"; fi
-  rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc}
+  rm -rf "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc,sb,tmp}
   exit 0 ;;
 run) ;;
 *) sed -n '2,12p' "$0" >&2; exit 2 ;;
@@ -98,7 +98,7 @@ cd "$root"
 dir=$(cache_dir); wt="$dir/$name"; branch="gemini/$name"
 [ -e "$wt" ] && die "worktree $wt already exists (clean it first)"
 mkdir -p "$dir"
-rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc}
+rm -rf "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc,sb,tmp}
 
 base=$(git rev-parse HEAD)
 main_before=$(git status --porcelain=v1 -uall; git rev-parse HEAD)
@@ -118,32 +118,68 @@ agy_args=(-p "$prompt" --model "gemini-4-hydrogen-$effort" --output-format strea
           --print-timeout "$timeout" --no-server)
 [ -n "$schema" ] && agy_args+=(--json-schema "$schema")
 
-confined=false
+# Sandbox policy, shared by bwrap (Linux) and Seatbelt (macOS). Writable: the
+# worktree, the repo's .git (objects and the worktree's metadata live there),
+# refs under refs/heads/gemini/ and agy's state dir. Everything else is
+# read-only, temp and cache dirs are private throwaways, and anything that
+# would let code escape later stays read-only: git hooks/config, and every part
+# of ~/.gemini that holds code or config agy runs or loads (config/ holds
+# hooks.json and the hook scripts it calls). The main checkout's git state
+# (HEAD, index, other refs) is read-only too, so Gemini cannot change the main
+# checkout at all.
+gem=$HOME/.gemini
+gitdir=$(git rev-parse --git-common-dir); gitdir=$(cd "$gitdir" && pwd -P)
+maindir=$(git rev-parse --absolute-git-dir); maindir=$(cd "$maindir" && pwd -P)  # differs from gitdir if $root is itself a worktree
+mkdir -p "$gitdir/hooks" "$gitdir/refs/heads/gemini"
+ro_paths=("$maindir/HEAD" "$maindir/index" "$maindir/HEAD.lock" "$maindir/index.lock"
+          "$gitdir/packed-refs" "$gitdir/hooks" "$gitdir/config" "$gitdir/info"
+          "$gem/config" "$gem/sandbox" "$gem/antigravity-cli/settings.json"
+          "$gem/antigravity-cli/bin" "$gem/antigravity-cli/builtin"
+          "$gem/antigravity-cli/plugin_cli_shims")
+
+confined=false sandbox=none
 if command -v bwrap >/dev/null; then
-  # Real confinement. Writable: the worktree, the repo's .git (objects and the
-  # worktree's metadata live there), refs under refs/heads/gemini/ and agy's state
-  # dir. Everything else is read-only, /tmp and ~/.cache are private throwaway tmpfs,
-  # and the files that would let code escape later (git hooks/config, agy
-  # hooks/settings/MCP config) stay read-only. The main checkout's git state (HEAD,
-  # index, other refs) is read-only too, so Gemini cannot change the main checkout
-  # at all. Order matters: later mounts sit on top of earlier ones.
-  gitdir=$(git rev-parse --git-common-dir); gitdir=$(cd "$gitdir" && pwd)
-  maindir=$(git rev-parse --absolute-git-dir)  # differs from gitdir if $root is itself a worktree
-  confined=true
+  # Order matters: later mounts sit on top of earlier ones.
+  confined=true sandbox=bwrap
   runner=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp
           --tmpfs "$HOME/.cache" --bind "$wt" "$wt"
-          --bind "$gitdir" "$gitdir" --bind "$HOME/.gemini" "$HOME/.gemini"
+          --bind "$gitdir" "$gitdir" --bind "$gem" "$gem"
           --ro-bind "$gitdir/refs" "$gitdir/refs"
           --bind "$gitdir/refs/heads/gemini" "$gitdir/refs/heads/gemini")
-  mkdir -p "$gitdir/hooks"
-  for p in "$maindir/HEAD" "$maindir/index" "$gitdir/packed-refs" \
-           "$gitdir/hooks" "$gitdir/config" "$gitdir/info" \
-           "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/config/mcp_config.json" \
-           "$HOME/.gemini/config/config.json" "$HOME/.gemini/antigravity-cli/settings.json"; do
+  for p in "${ro_paths[@]}"; do
     [ -e "$p" ] && runner+=(--ro-bind "$p" "$p")
   done
   runner+=(--share-net --die-with-parent --chdir "$wt"
            agy "${agy_args[@]}" --dangerously-skip-permissions)
+elif [ "$(uname -s)" = Darwin ] && [ -x /usr/bin/sandbox-exec ]; then
+  # Seatbelt: the kernel sandbox behind sandbox-exec (deprecated as a CLI but
+  # what Claude Code, Codex and Gemini CLI use on macOS). The last matching rule
+  # wins, so: deny all writes, allow the writable set, deny the read-only paths
+  # inside it, then allow refs/heads/gemini/ back. Seatbelt matches real paths
+  # (/tmp is /private/tmp), so every path is resolved first. Temp and cache go
+  # to a per-run dir that is deleted afterwards.
+  confined=true sandbox=seatbelt
+  sbtmp="$dir/$name.tmp"; mkdir -p "$sbtmp/cache"; sbtmp=$(cd "$sbtmp" && pwd -P)
+  wtr=$(cd "$wt" && pwd -P); gem=$(cd "$gem" && pwd -P)
+  q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+  {
+    echo '(version 1)'
+    echo '(allow default)'
+    echo '(deny file-write*)'
+    echo "(allow file-write* (subpath $(q "$wtr")) (subpath $(q "$gitdir")) (subpath $(q "$gem"))"
+    echo "  (subpath $(q "$sbtmp")) (subpath \"/dev\"))"
+    echo '(deny file-write*'
+    echo "  (subpath $(q "$gitdir/refs"))"
+    for p in "${ro_paths[@]}"; do
+      p=${p/#$HOME\/.gemini/$gem}
+      echo "  (literal $(q "$p")) (subpath $(q "$p"))"
+    done
+    echo ')'
+    echo "(allow file-write* (subpath $(q "$gitdir/refs/heads/gemini")))"
+  } > "$dir/$name.sb"
+  runner=(/usr/bin/sandbox-exec -f "$dir/$name.sb"
+          env TMPDIR="$sbtmp/" XDG_CACHE_HOME="$sbtmp/cache"
+          agy "${agy_args[@]}" --dangerously-skip-permissions)
 else
   # No OS sandbox: agy's own auto mode decides what to approve. It does NOT
   # confine writes to the worktree, so we check the main checkout afterwards.
@@ -197,6 +233,7 @@ else
   (cd "$wt" && "$self" _exec "$dir" "$name") >/dev/null || true
 fi
 rc=$(cat "$dir/$name.rc")
+rm -rf "$dir/$name.tmp"  # Seatbelt run's private temp/cache
 
 # Commit anything Gemini left uncommitted so the branch holds all of its work,
 # minus caches and dependency folders its test runs tend to leave behind.
@@ -220,7 +257,7 @@ if ! $confined; then
   [ "$main_before" != "$main_after" ] && main_changed=true
 fi
 
-NAME=$name RC=$rc BRANCH=$branch WT=$wt BASE=$base CONFINED=$confined MAIN_CHANGED=$main_changed \
+NAME=$name RC=$rc BRANCH=$branch WT=$wt BASE=$base CONFINED=$confined SANDBOX=$sandbox MAIN_CHANGED=$main_changed \
 UI=$ui COMMITS=$(git log --oneline "$base..$branch" | wc -l) \
 DIFFSTAT=$(git diff --stat "$base" "$branch" | tail -n 1) \
 RESULT_FILE="$dir/$name.json" STDERR_LOG="$dir/$name.stderr" python3 -I -c '
@@ -235,7 +272,7 @@ print(json.dumps({
     "response": r.get("response"), "denied_actions": r.get("denied_actions", []),
     "branch": e["BRANCH"], "worktree": e["WT"], "base": e["BASE"], "ran_in": e["UI"],
     "commits": int(e["COMMITS"]), "diffstat": e["DIFFSTAT"].strip(),
-    "confined": e["CONFINED"] == "true", "MAIN_CHECKOUT_CHANGED": e["MAIN_CHANGED"] == "true",
+    "confined": e["CONFINED"] == "true", "sandbox": e["SANDBOX"], "MAIN_CHECKOUT_CHANGED": e["MAIN_CHANGED"] == "true",
     "usage": r.get("usage"), "stderr_log": e["STDERR_LOG"],
 }, indent=2))'
 $main_changed && echo "gemini-offload: WARNING: the main checkout at $root changed during the run" >&2
