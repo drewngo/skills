@@ -38,7 +38,7 @@ EOF
 ## Review, always
 
 Gemini's output is a draft, not a result. From the JSON report:
-1. If `MAIN_CHECKOUT_CHANGED` is true, stop and tell the user: Gemini wrote outside its worktree (only possible when `confined` is false). Inspect `git status` before anything else.
+1. If `MAIN_CHECKOUT_CHANGED` is true, stop and tell the user: the main checkout changed during an unconfined run, so Gemini may have written outside its worktree. Inspect `git status` before anything else. (Confined runs skip this check: Gemini can't change the main checkout there.)
 2. If `status` isn't `SUCCESS` or `denied_actions` is non-empty, read `stderr_log`; the work may be partial.
 3. Review the actual diff, not just Gemini's summary: `git diff <base> gemini/<name>`. Check for junk files (caches, build output), scope creep, and claims of verification that didn't happen. Re-run the tests yourself.
 4. Bring it in with `git merge --squash gemini/<name>` or cherry-pick specific commits, fixing what's wrong; or discard it. Then `clean <name>` (with `-f` after a squash merge).
@@ -47,4 +47,6 @@ Tell the user briefly what you offloaded and what you changed in review.
 
 ## Isolation caveat
 
-`bwrap` is installed, so `agy` runs inside it (`confined: true`). Writable: the worktree, the repo's `.git` (minus `hooks/`, `config`, `info/`, which are read-only) and `~/.gemini` (minus its hooks, MCP config and settings). `/tmp` and `~/.cache` are throwaway copies; everything else is read-only. Network is open. Remaining gaps: Gemini could still move other branches' refs in `.git` (the report only catches changes to the checked-out branch), so glance at `git branch -v` if a report looks odd. If `confined` is ever false (no `bwrap`), `agy --mode auto` can write anywhere, so tell the user.
+`bwrap` is installed, so `agy` runs inside it (`confined: true`). Writable: the worktree, the repo's `.git` objects and worktree metadata, refs under `refs/heads/gemini/`, and `~/.gemini` (minus its hooks, MCP config and settings). Read-only inside `.git`: `hooks/`, `config`, `info/`, `HEAD`, `index`, `packed-refs` and all other refs, so the main checkout and other branches can't change. `/tmp` and `~/.cache` are throwaway copies; everything else is read-only. Network is open. Remaining gap: Gemini can touch other `gemini/*` branches, so keep parallel runs' results separate when reviewing.
+
+If `confined` is ever false (no `bwrap`, e.g. on macOS), `agy --mode auto` can write anywhere, so tell the user. The main-checkout check only works in that mode if nothing else changes the main checkout, so don't edit or commit there while an unconfined run is going: run it in the foreground or work elsewhere.
