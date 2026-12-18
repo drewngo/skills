@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Offload a task to Gemini (via the `agy` CLI) in its own git worktree.
+#
+#   gemini-offload run   [-e low|medium|high|xhigh] [-n NAME] [-t TIMEOUT] [-s SCHEMA] [-H] [PROMPT_FILE|-]
+#   gemini-offload list
+#   gemini-offload clean NAME [-f]
+#
+# `run` must be called from inside a git repo. It creates branch gemini/NAME at HEAD,
+# checked out in ~/.cache/gemini-offload/<repo>/NAME, runs agy there, commits whatever
+# Gemini left uncommitted, and prints a JSON report on stdout.
+# Inside herdr (HERDR_ENV=1) the run happens in a new herdr pane showing a live log,
+# reported to herdr as an agent; -H forces a plain background run instead.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+self="$here/$(basename "${BASH_SOURCE[0]}")"
+die() { echo "gemini-offload: $*" >&2; exit 2; }
+command -v agy >/dev/null || die "agy not found on PATH"
+
+repo_root() { git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"; }
+cache_dir() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/gemini-offload/$(basename "$(repo_root)")"; }
+in_herdr() { [ "${HERDR_ENV:-}" = 1 ] && command -v herdr >/dev/null; }
+
+# ---------------------------------------------------------------------------
+# _exec DIR NAME: the agy run itself. Runs inline, or as the command of a herdr
+# pane. Reads $DIR/$NAME.args (NUL-separated argv), writes $NAME.json (result),
+# $NAME.ndjson (raw stream), and finally $NAME.rc (exit code, the done marker).
+# ---------------------------------------------------------------------------
+if [ "${1:-}" = _exec ]; then
+  dir=$2 name=$3
+  rc=1
+  pane=${HERDR_PANE_ID:-}
+  report() {
+    [ -n "$pane" ] && in_herdr || return 0
+    herdr pane report-agent "$pane" --source gemini-offload --agent "gemini-$name" \
+      --state "$1" ${2:+--message "$2"} >/dev/null 2>&1 || true
+  }
+  trap 'report idle "finished (exit $rc)"; echo "$rc" > "$dir/$name.rc"' EXIT
+  report working "gemini-offload $name"
+  [ -n "$pane" ] && in_herdr && herdr pane rename "$pane" "gemini:$name" >/dev/null 2>&1 || true
+  export GIT_AUTHOR_NAME="Gemini (agy)" GIT_AUTHOR_EMAIL="gemini-offload@localhost"
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
+  mapfile -d '' runner < "$dir/$name.args"
+  set +e
+  "${runner[@]}" 2>"$dir/$name.stderr" | tee "$dir/$name.ndjson" | python3 -I "$here/agy-view.py" "$dir/$name.json"
+  rc=${PIPESTATUS[0]}
+  set -e
+  exit "$rc"
+fi
+
+cmd=${1:-}; shift || true
+case "$cmd" in
+list)
+  git worktree list | grep -F "/gemini-offload/" || echo "(no gemini worktrees)"
+  exit 0 ;;
+clean)
+  name=${1:-}; [ -n "$name" ] || die "usage: clean NAME [-f]"
+  force=${2:-}
+  dir=$(cache_dir); wt="$dir/$name"
+  if [ -f "$dir/$name.pane" ] && in_herdr; then
+    herdr pane close "$(cat "$dir/$name.pane")" >/dev/null 2>&1 || true
+  fi
+  git worktree remove ${force:+--force} "$wt"
+  if [ -n "$force" ]; then git branch -D "gemini/$name"; else git branch -d "gemini/$name"; fi
+  rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,prompt}
+  exit 0 ;;
+run) ;;
+*) sed -n '2,12p' "$0" >&2; exit 2 ;;
+esac
+
+effort=medium name="" timeout=20m schema="" headless=false
+while getopts "e:n:t:s:H" o; do
+  case $o in
+    e) effort=$OPTARG ;; n) name=$OPTARG ;; t) timeout=$OPTARG ;; s) schema=$OPTARG ;;
+    H) headless=true ;; *) die "bad option" ;;
+  esac
+done
+shift $((OPTIND - 1))
+case $effort in low|medium|high|xhigh) ;; *) die "effort must be low|medium|high|xhigh" ;; esac
+
+src=${1:--}
+if [ "$src" = - ]; then task=$(cat); else task=$(cat "$src"); fi
+[ -n "$task" ] || die "empty prompt"
+
+root=$(repo_root)
+cd "$root"
+[ -n "$name" ] || name="task-$(date +%Y%m%d-%H%M%S)"
+[[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "NAME may only contain letters, digits, . _ -"
+dir=$(cache_dir); wt="$dir/$name"; branch="gemini/$name"
+[ -e "$wt" ] && die "worktree $wt already exists (clean it first)"
+mkdir -p "$dir"
+rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane}
+
+base=$(git rev-parse HEAD)
+main_before=$(git status --porcelain=v1 -uall; git rev-parse HEAD)
+git worktree add -q -b "$branch" "$wt" "$base"
+
+prompt="You are working in a dedicated git worktree at $wt (branch $branch).
+Rules:
+- Only create, edit or delete files inside $wt. Never touch $root or any other path outside the worktree.
+- Do not push, do not switch branches, do not modify git config.
+- When finished, commit your changes on this branch with a clear message.
+- End with a short summary: what you changed, what you verified (tests/commands run), and anything left unfinished or uncertain.
+
+Task:
+$task"
+
+agy_args=(-p "$prompt" --model "gemini-4-hydrogen-$effort" --output-format stream-json
+          --print-timeout "$timeout" --no-server)
+[ -n "$schema" ] && agy_args+=(--json-schema "$schema")
+
+confined=false
+if command -v bwrap >/dev/null; then
+  # Real confinement. Writable: the worktree, the repo's .git (objects/refs and the
+  # worktree's metadata live there) and agy's state dir. Everything else is read-only,
+  # /tmp and ~/.cache are private throwaway tmpfs, and the files that would let code
+  # escape later (git hooks/config, agy hooks/settings/MCP config) stay read-only.
+  # Order matters: later mounts sit on top of earlier ones.
+  gitdir=$(git rev-parse --git-common-dir); gitdir=$(cd "$gitdir" && pwd)
+  confined=true
+  runner=(bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp
+          --tmpfs "$HOME/.cache" --bind "$wt" "$wt"
+          --bind "$gitdir" "$gitdir" --bind "$HOME/.gemini" "$HOME/.gemini")
+  mkdir -p "$gitdir/hooks"
+  for p in "$gitdir/hooks" "$gitdir/config" "$gitdir/info" \
+           "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/config/mcp_config.json" \
+           "$HOME/.gemini/config/config.json" "$HOME/.gemini/antigravity-cli/settings.json"; do
+    [ -e "$p" ] && runner+=(--ro-bind "$p" "$p")
+  done
+  runner+=(--share-net --die-with-parent --chdir "$wt"
+           agy "${agy_args[@]}" --dangerously-skip-permissions)
+else
+  # No OS sandbox: agy's own auto mode decides what to approve. It does NOT
+  # confine writes to the worktree, so we check the main checkout afterwards.
+  runner=(agy "${agy_args[@]}" --mode auto)
+fi
+printf '%s\0' "${runner[@]}" > "$dir/$name.args"
+
+ui=background
+if ! $headless && in_herdr; then
+  # Stack Gemini panes: split below the newest live one, else to the right of ours.
+  anchor=(--current --direction right)
+  last="$dir/../.last-pane"
+  if [ -f "$last" ] && herdr pane get "$(cat "$last")" >/dev/null 2>&1; then
+    anchor=(--pane "$(cat "$last")" --direction down)
+  fi
+  split=$(herdr pane split "${anchor[@]}" --cwd "$wt" --no-focus)
+  pane=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["result"]["pane"]["pane_id"])' <<<"$split") \
+    || die "could not read pane id from herdr: $split"
+  echo "$pane" > "$dir/$name.pane"; echo "$pane" > "$last"
+  herdr pane run "$pane" "$(printf '%q ' "$self" _exec "$dir" "$name")" >/dev/null
+  ui="herdr pane $pane"
+  # Wait for the done marker; give up if the pane disappears (closed by the user).
+  misses=0
+  until [ -f "$dir/$name.rc" ]; do
+    sleep 3
+    if herdr pane get "$pane" >/dev/null 2>&1; then misses=0; else misses=$((misses + 1)); fi
+    [ "$misses" -ge 3 ] && { echo 1 > "$dir/$name.rc"; echo "gemini-offload: pane $pane went away" >&2; }
+  done
+else
+  (cd "$wt" && "$self" _exec "$dir" "$name") >/dev/null || true
+fi
+rc=$(cat "$dir/$name.rc")
+
+# Commit anything Gemini left uncommitted so the branch holds all of its work.
+if [ -n "$(git -C "$wt" status --porcelain)" ]; then
+  git -C "$wt" add -A
+  git -C "$wt" -c user.name="Gemini (agy)" -c user.email="gemini-offload@localhost" \
+    commit -qm "gemini-offload: uncommitted changes from $name"
+fi
+
+main_after=$(git status --porcelain=v1 -uall; git rev-parse HEAD)
+main_changed=false; [ "$main_before" != "$main_after" ] && main_changed=true
+
+NAME=$name RC=$rc BRANCH=$branch WT=$wt BASE=$base CONFINED=$confined MAIN_CHANGED=$main_changed \
+UI=$ui COMMITS=$(git log --oneline "$base..$branch" | wc -l) \
+DIFFSTAT=$(git diff --stat "$base" "$branch" | tail -n 1) \
+RESULT_FILE="$dir/$name.json" STDERR_LOG="$dir/$name.stderr" python3 -I -c '
+import json, os
+e = os.environ
+try:
+    r = json.load(open(e["RESULT_FILE"]))
+except Exception:
+    r = {"status": "NO_RESULT"}
+print(json.dumps({
+    "name": e["NAME"], "exit_code": int(e["RC"]), "status": r.get("status"),
+    "response": r.get("response"), "denied_actions": r.get("denied_actions", []),
+    "branch": e["BRANCH"], "worktree": e["WT"], "base": e["BASE"], "ran_in": e["UI"],
+    "commits": int(e["COMMITS"]), "diffstat": e["DIFFSTAT"].strip(),
+    "confined": e["CONFINED"] == "true", "MAIN_CHECKOUT_CHANGED": e["MAIN_CHANGED"] == "true",
+    "usage": r.get("usage"), "stderr_log": e["STDERR_LOG"],
+}, indent=2))'
+$main_changed && echo "gemini-offload: WARNING: the main checkout at $root changed during the run" >&2
+exit 0
