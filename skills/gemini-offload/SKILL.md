@@ -40,7 +40,7 @@ EOF
 Gemini's output is a draft, not a result. From the JSON report:
 1. If `MAIN_CHECKOUT_CHANGED` is true, stop and tell the user: the main checkout changed during an unconfined run, so Gemini may have written outside its worktree. Inspect `git status` before anything else. (Confined runs skip this check: Gemini can't change the main checkout there.)
 2. If `status` isn't `SUCCESS` or `denied_actions` is non-empty, read `stderr_log`; the work may be partial.
-3. Review the actual diff, not just Gemini's summary: `git diff <base> gemini/<name>`. Check for junk files (caches, build output), scope creep, and claims of verification that didn't happen. Re-run the tests yourself.
+3. Review the actual diff, not just Gemini's summary: `git diff <base> gemini/<name>`. The script skips common caches (`__pycache__`, `node_modules`, `.venv`, `.DS_Store` and the like) when it commits leftovers, but Gemini may commit junk itself, so still check for caches and build output, scope creep, and claims of verification that didn't happen. Re-run the tests yourself.
 4. Bring it in with `git merge --squash gemini/<name>` or cherry-pick specific commits, fixing what's wrong; or discard it. Then `clean <name>` (with `-f` after a squash merge).
 
 Tell the user briefly what you offloaded and what you changed in review.

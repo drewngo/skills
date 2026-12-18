@@ -8,8 +8,10 @@
 # `run` must be called from inside a git repo. It creates branch gemini/NAME at HEAD,
 # checked out in ~/.cache/gemini-offload/<repo>/NAME, runs agy there, commits whatever
 # Gemini left uncommitted, and prints a JSON report on stdout.
-# Inside herdr (HERDR_ENV=1) the run happens in a new herdr pane showing a live log,
-# reported to herdr as an agent; -H forces a plain background run instead.
+# Inside the herdr app (HC_TERMINAL_ID set, `hc` on PATH) the run happens in an hc
+# terminal named gemini-NAME, a child of the caller's terminal, so it shows as a
+# sub-agent in herdr's panel with a live log. Inside the older herdr multiplexer
+# (HERDR_ENV=1) it opens a new herdr pane instead. -H forces a plain background run.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -20,6 +22,7 @@ command -v agy >/dev/null || die "agy not found on PATH"
 repo_root() { git rev-parse --show-toplevel 2>/dev/null || die "not inside a git repository"; }
 cache_dir() { echo "${XDG_CACHE_HOME:-$HOME/.cache}/gemini-offload/$(basename "$(repo_root)")"; }
 in_herdr() { [ "${HERDR_ENV:-}" = 1 ] && command -v herdr >/dev/null; }
+in_hc() { [ -n "${HC_TERMINAL_ID:-}" ] && command -v hc >/dev/null; }
 
 # ---------------------------------------------------------------------------
 # _exec DIR NAME: the agy run itself. Runs inline, or as the command of a herdr
@@ -61,9 +64,14 @@ clean)
   if [ -f "$dir/$name.pane" ] && in_herdr; then
     herdr pane close "$(cat "$dir/$name.pane")" >/dev/null 2>&1 || true
   fi
+  if [ -f "$dir/$name.hc" ] && command -v hc >/dev/null; then
+    t=$(cat "$dir/$name.hc")
+    hc kill "$t" >/dev/null 2>&1 || true
+    hc rm "$t" >/dev/null 2>&1 || true
+  fi
   git worktree remove ${force:+--force} "$wt"
   if [ -n "$force" ]; then git branch -D "gemini/$name"; else git branch -d "gemini/$name"; fi
-  rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,prompt}
+  rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc}
   exit 0 ;;
 run) ;;
 *) sed -n '2,12p' "$0" >&2; exit 2 ;;
@@ -90,7 +98,7 @@ cd "$root"
 dir=$(cache_dir); wt="$dir/$name"; branch="gemini/$name"
 [ -e "$wt" ] && die "worktree $wt already exists (clean it first)"
 mkdir -p "$dir"
-rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane}
+rm -f "$dir/$name".{json,ndjson,stderr,args,rc,pane,hc}
 
 base=$(git rev-parse HEAD)
 main_before=$(git status --porcelain=v1 -uall; git rev-parse HEAD)
@@ -144,7 +152,28 @@ fi
 printf '%s\0' "${runner[@]}" > "$dir/$name.args"
 
 ui=background
-if ! $headless && in_herdr; then
+if ! $headless && in_hc; then
+  # hc names: 1-32 of a-z 0-9 - _
+  tname=$(printf 'gemini-%s' "$name" | tr 'A-Z.' 'a-z-' | cut -c1-32)
+  started=$(hc run --bg --json --no-notify --name "$tname" --cwd "$wt" \
+    --label "gemini-offload=$name" -- "$self" _exec "$dir" "$name") \
+    || die "hc could not start the run terminal: $started"
+  term=$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["address"])' <<<"$started") \
+    || die "could not read terminal address from hc: $started"
+  echo "$term" > "$dir/$name.hc"
+  ui="hc terminal $term ($tname)"
+  # Wait for the done marker; give up if the terminal ends without one (killed).
+  until [ -f "$dir/$name.rc" ]; do
+    hc wait "$term" --timeout 600 >/dev/null 2>&1 || sleep 3
+    [ -f "$dir/$name.rc" ] && break
+    state=$(hc get "$term" --json 2>/dev/null \
+      | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("state", ""))' 2>/dev/null) || state=""
+    if [ "$state" != live ]; then
+      sleep 2
+      [ -f "$dir/$name.rc" ] || { echo 1 > "$dir/$name.rc"; echo "gemini-offload: terminal $term ended without a result" >&2; }
+    fi
+  done
+elif ! $headless && in_herdr; then
   # Stack Gemini panes: split below the newest live one, else to the right of ours.
   anchor=(--current --direction right)
   last="$dir/../.last-pane"
@@ -169,11 +198,17 @@ else
 fi
 rc=$(cat "$dir/$name.rc")
 
-# Commit anything Gemini left uncommitted so the branch holds all of its work.
+# Commit anything Gemini left uncommitted so the branch holds all of its work,
+# minus caches and dependency folders its test runs tend to leave behind.
+junk=(__pycache__ '*.pyc' .pytest_cache .mypy_cache .ruff_cache node_modules .venv venv .DS_Store)
 if [ -n "$(git -C "$wt" status --porcelain)" ]; then
-  git -C "$wt" add -A
-  git -C "$wt" -c user.name="Gemini (agy)" -c user.email="gemini-offload@localhost" \
-    commit -qm "gemini-offload: uncommitted changes from $name"
+  excludes=()
+  for j in "${junk[@]}"; do excludes+=(":(exclude,glob)**/$j" ":(exclude,glob)**/$j/**"); done
+  git -C "$wt" add -A -- . "${excludes[@]}"
+  if ! git -C "$wt" diff --cached --quiet; then
+    git -C "$wt" -c user.name="Gemini (agy)" -c user.email="gemini-offload@localhost" \
+      commit -qm "gemini-offload: uncommitted changes from $name"
+  fi
 fi
 
 # Confined runs cannot touch the main checkout (it and its HEAD/index/refs are
